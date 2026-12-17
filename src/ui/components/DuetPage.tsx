@@ -16,6 +16,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { AnatomyView3D, type HeadFeed } from "./AnatomyView3D.tsx";
+import { ChoirStage3D } from "./ChoirStage3D.tsx";
 import { Screen } from "./Screen.tsx";
 import { TeleTrack } from "../../show/tele.ts";
 import { Transport } from "../../show/transport.ts";
@@ -61,6 +62,7 @@ export function DuetPage(props: { id: string }) {
   const [transport, setTransport] = useState<Transport | null>(null);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [stageMode, setStageMode] = useState<"stage" | "grid">("stage");
   const [, setTick] = useState(0);
 
   useEffect(() => {
@@ -84,7 +86,7 @@ export function DuetPage(props: { id: string }) {
       const words = melodies.map((m) => {
         if (!m) return null;
         try {
-          return sungWords(m, m.syllables ?? lyricsToSyllables(m.lyrics), show.spell);
+          return sungWords(m, m.syllables ?? lyricsToSyllables(m.lyrics, m.lang ?? "en"), show.spell);
         } catch (e) {
           console.warn("duet: no words for a voice:", e);
           return null;
@@ -118,16 +120,27 @@ export function DuetPage(props: { id: string }) {
     );
   const st = transport?.state ?? { playing: false, time: 0, duration: 0, epoch: 0 };
   const title = loaded?.show.title ?? "Loading…";
+  const recordMode = new URLSearchParams(window.location.search).has("record");
   return (
     <div className="duet">
       <header className="duet-top">
         <span className="wordmark">Chimera</span>
         <span className="duet-title">{title}</span>
+        {!recordMode && (
+          <button className="duet-mode-btn" onClick={() => setStageMode((m) => (m === "stage" ? "grid" : "stage"))}>
+            {stageMode === "stage" ? "Kafa Grid" : "3D Smokin Sahne"}
+          </button>
+        )}
       </header>
-      <main className="duet-heads" style={{ "--voices": loaded?.voices.length ?? 2 } as React.CSSProperties}>
-        {loaded && transport ? loaded.voices.map((v, i) => <Head key={i} name={v.name} track={v.track} words={v.words} show={loaded.show} transport={transport} facing={i > 0 && i === loaded.voices.length - 1 ? -1 : 1} />) : <p className="duet-msg">Loading the song…</p>}
-      </main>
-      <footer className="duet-bar">
+      {loaded && transport && stageMode === "stage" ? (
+        <ChoirStage3D title={title} bpm={loaded.show.bpm} downbeat={loaded.show.downbeat} voices={loaded.voices} transport={transport} />
+      ) : (
+        <main className="duet-heads" style={{ "--voices": loaded?.voices.length ?? 2, "--cols": loaded && loaded.voices.length > 3 ? Math.ceil(loaded.voices.length / 2) : (loaded?.voices.length ?? 2) } as React.CSSProperties}>
+          {loaded && transport ? loaded.voices.map((v, i) => <Head key={i} name={v.name} track={v.track} words={v.words} show={loaded.show} transport={transport} facing={i > 0 && i === loaded.voices.length - 1 ? -1 : 1} />) : <p className="duet-msg">Loading the song…</p>}
+        </main>
+      )}
+      {!recordMode && (
+        <footer className="duet-bar">
         <button className="primary large" disabled={!loaded} onClick={() => (st.playing ? transport?.pause() : transport?.play())}>
           {st.playing ? "Pause" : st.duration > 0 && st.time >= st.duration - 0.05 ? "Again" : "Play"}
         </button>
@@ -145,7 +158,8 @@ export function DuetPage(props: { id: string }) {
           onChange={(e) => transport?.seek(Number(e.target.value))}
           style={{ "--pos": `${st.duration ? (100 * st.time) / st.duration : 0}%` } as React.CSSProperties}
         />
-      </footer>
+        </footer>
+      )}
     </div>
   );
 }

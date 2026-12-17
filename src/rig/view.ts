@@ -65,6 +65,18 @@ void main() {
   if (uMode > 0.5 && uMode < 1.5) {
     line = heatColour(vHeat);
     fill = mix(uFill, vec3(0.35, 0.03, 0.02), smoothstep(0.8, 1.6, vHeat) * 0.6);
+  } else if (uMode > 2.5) {
+    if (vTint.b > 0.7 && vTint.r < 0.2) {
+      // Chimera blue wireframe (neck, head, hands)
+    } else if (vTint.r > 0.7) {
+      fill = vec3(0.75, 0.78, 0.84) * (0.45 + 0.55 * facing);
+      line = vec3(0.65, 0.68, 0.74);
+      edge = vec3(0.2, 0.22, 0.25);
+    } else {
+      fill = vec3(0.006, 0.008, 0.013) + vec3(0.018) * rim;
+      line = vec3(0.02, 0.026, 0.038);
+      edge = vec3(0.018, 0.022, 0.032);
+    }
   } else if (uMode > 1.5) {
     line = vTint;
     fill = uFill + 0.12 * vTint;
@@ -75,7 +87,7 @@ void main() {
   gl_FragColor = vec4(col, uAlpha * (1.0 - 0.75 * uBack));
 }`;
 
-export type Mode = "wire" | "heat" | "weights";
+export type Mode = "wire" | "heat" | "weights" | "tuxedo";
 export interface Look {
   fill: [number, number, number];
   line: [number, number, number];
@@ -158,7 +170,38 @@ export class RigView {
     }
   }
   set mode(m: Mode) {
-    for (const mat of [this.mat, this.backMat]) mat.uniforms.uMode.value = m === "wire" ? 0 : m === "heat" ? 1 : 2;
+    const v = m === "wire" ? 0 : m === "heat" ? 1 : m === "weights" ? 2 : 3;
+    for (const mat of [this.mat, this.backMat]) mat.uniforms.uMode.value = v;
+  }
+
+  /** Paint the rig's own mesh as a seamless tuxedo (neck/head/hands stay Chimera blue wireframe) */
+  applyTuxedo(): void {
+    const P = this.rig.rest;
+    const rc = this.rig.header.rimShape.centre;
+    const collarY = rc[1] - 5.5;
+    const T = this.geo.getAttribute("tint") as THREE.BufferAttribute;
+    const A = T.array as Float32Array;
+    for (let c = 0; c < this.corner.length; c++) {
+      const vi = this.corner[c];
+      const x = P[3 * vi], y = P[3 * vi + 1], z = P[3 * vi + 2];
+      // Head, neck, or outstretched hands (|z| > 58 in T-pose) stay glowing Chimera blue
+      if (y > collarY || Math.abs(z) > 58) {
+        A[3 * c] = 0.0; A[3 * c + 1] = 0.5; A[3 * c + 2] = 1.0;
+      } else {
+        // White dress shirt V on front chest (rig faces +X)
+        const vTop = collarY + 0.5;
+        const vBot = collarY - 24;
+        const t = (y - vBot) / (vTop - vBot);
+        if (x > rc[0] + 1.5 && t > 0 && t <= 1 && Math.abs(z) < 9.5 * t) {
+          A[3 * c] = 1.0; A[3 * c + 1] = 1.0; A[3 * c + 2] = 1.0;
+        } else {
+          // Matte black tuxedo jacket & trousers
+          A[3 * c] = 0.0; A[3 * c + 1] = 0.0; A[3 * c + 2] = 0.0;
+        }
+      }
+    }
+    T.needsUpdate = true;
+    this.mode = "tuxedo";
   }
   set showBones(on: boolean) {
     this.bones.visible = this.joints.visible = on;

@@ -2,13 +2,14 @@
  * The words at a duet head's mouth: each sung note's syllable over the note's time, from the voice's
  * melody file (the one `chimera render notes` sang), as Sing mode's demo shows them.
  */
-import type { Syllable } from "../wasm/types.ts";
+import type { Lang, Syllable } from "../wasm/types.ts";
 import type { MouthWord } from "../ui/mouthWords.ts";
 
-/** a melody file: `{"bpm", "t0"?, "lyrics", "notes": [[midi, beats], ...]}` (midi <= 0 is a rest) */
+/** a melody file: `{"bpm", "t0"?, "lang"?, "lyrics", "notes": [[midi, beats], ...]}` (midi <= 0 is a rest) */
 export interface Melody {
   bpm: number;
   t0?: number;
+  lang?: Lang;
   lyrics: string;
   notes: [number, number][];
   /** sung syllables from a language front end: used instead of reading the lyrics as English */

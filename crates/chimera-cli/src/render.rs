@@ -6,7 +6,7 @@ use chimera::analysis::lpc::{FormantOpts, estimate_formants};
 use chimera::anatomy::human::{ArticKey, BodyMix, N_ARTIC};
 use chimera::analysis::pitch::{YinOpts, yin_pitch};
 use chimera::control::beat_player::BeatPlayer;
-use chimera::control::score::Gesture;
+use chimera::control::score::{ControlKey, Gesture, Targets};
 use chimera::creatures::types::ParamRole;
 use chimera::creatures::voice::CreatureVoice;
 use chimera::creatures::{CREATURES, creature_by_id};
@@ -27,7 +27,7 @@ use chimera::phonetics::syllables::{Lang, lyrics_in, lyrics_to_syllables};
 use chimera::phonetics::spanish::{Dialect, NEUTRO, SpanishG2P};
 use chimera::phonetics::finnish;
 use chimera::phonetics::turkish;
-use chimera::phonetics::{Intonation, Phrase, Plan, Syllable};
+use chimera::phonetics::{Bend, Edge, Intonation, Phrase, Plan, Syllable};
 use chimera::voice::human_voice::{HumanVoice, SCOPE_POINTS, SourcePatch, VoiceTelemetry};
 use std::io::Read;
 use std::time::Instant;
@@ -600,25 +600,50 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
     let input = a.first().ok_or("render notes <in.json> <out> [male|female|child] [--artic tracks.json] [--tele voice.tele]")?;
     let out_name = wav_name(arg(a, 1, "out/notes"));
     let body_name = arg(a, 2, "male");
-    let b = body(body_name)?;
     let text = std::fs::read_to_string(input).map_err(|e| format!("{input}: {e}"))?;
     let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{input}: {e}"))?;
+    let mix = if let Some(bm) = j.get("bodyMix") {
+        BodyMix {
+            female: bm["female"].as_f64().unwrap_or(0.0),
+            child: bm["child"].as_f64().unwrap_or(0.0),
+        }
+    } else {
+        body_mix(body_name)?
+    };
+    let b = mix.body();
     let bpm = j["bpm"].as_f64().ok_or("bpm missing")?;
     let vibrato = j["vibrato"].as_f64().unwrap_or(35.0);
-    let raw: Vec<[f64; 2]> = serde_json::from_value(j["notes"].clone()).map_err(|e| format!("notes: {e}"))?;
+    let expressive = j["expressive"].as_bool().unwrap_or(false);
+    let f0_track: Option<Vec<[f64; 2]>> = match j.get("f0Track") {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("f0Track: {e}"))?),
+        None => None,
+    };
+    let breath_track: Option<Vec<[f64; 2]>> = match j.get("breathTrack") {
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| format!("breathTrack: {e}"))?),
+        None => None,
+    };
+    // Support both [midi, beats] and [midi, beats, vel]
+    let raw_arr = j["notes"].as_array().ok_or("notes: expected array")?;
+    let mut raw: Vec<[f64; 3]> = Vec::with_capacity(raw_arr.len());
+    for item in raw_arr {
+        let pair = item.as_array().ok_or("note: expected [midi, beats(, vel)]")?;
+        if pair.len() < 2 {
+            return Err("note needs [midi, beats]".into());
+        }
+        let midi = pair[0].as_f64().ok_or("note midi")?;
+        let beats = pair[1].as_f64().ok_or("note beats")?;
+        let vel = pair.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0);
+        raw.push([midi, beats, vel]);
+    }
     // "syllables" sing what a language front end wrote; otherwise the lyrics go through the front
     // ends, Latin script read as "lang" ("en", the default, "tr" or "es"), with "dialect" for Spanish
-    let syl: Vec<Syllable> = if j.get("syllables").is_some() {
-        // precomputed syllables carry their own sounds: `lang` and `dialect` are not read, so a
-        // file with "lang": "ko" (or null) renders as it did before Spanish existed
+    let mut syl: Vec<Syllable> = if j.get("syllables").is_some() {
         serde_json::from_value(j["syllables"].clone()).map_err(|e| format!("syllables: {e}"))?
     } else {
         let lang = match j.get("lang") {
             None => Lang::En,
             Some(l) => serde_json::from_value(l.clone()).map_err(|e| format!("lang: {e}"))?,
         };
-        // the dialect field belongs to Spanish lyrics; an English notes file may carry one and
-        // must render as it did on main
         let dialect = match j.get("dialect").filter(|_| lang == Lang::Es) {
             None => None,
             Some(d) => {
@@ -633,25 +658,64 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         return Err(format!("{} syllables for {sounding} notes: {}", syl.len(),
             syl.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ")));
     }
+    // Optional expressive Turkish/pop phrasing: gentle pitch scoops on long/accented notes
+    if expressive {
+        let mut prev_midi: Option<f64> = None;
+        let mut sk = 0usize;
+        for n in &raw {
+            if n[0] > 0.0 {
+                let s = &mut syl[sk];
+                if !s.melisma.unwrap_or(false) && s.pitch.is_empty() {
+                    let leap_up = prev_midi.is_some_and(|pm| n[0] - pm >= 2.0);
+                    if n[1] >= 0.75 || (leap_up && n[1] >= 0.45) || n[2] >= 1.08 {
+                        let scoop = if leap_up { -0.9 } else { -0.55 };
+                        s.pitch.push(Bend { at: Edge::Start, len: 0.28, max: 0.065, st: scoop });
+                    }
+                    if s.phrase_end && n[1] >= 1.0 {
+                        s.pitch.push(Bend { at: Edge::End, len: 0.22, max: 0.09, st: -0.35 });
+                    }
+                }
+                prev_midi = Some(n[0]);
+                sk += 1;
+            } else {
+                prev_midi = None;
+            }
+        }
+    }
     let t0 = j["t0"].as_f64().unwrap_or(0.3);
     let beat = 60.0 / bpm;
     let mut v = HumanVoice::new(FS, b, 2);
     let first = raw.iter().find(|n| n[0] > 0.0).ok_or("no notes")?;
+    let src = j.get("source");
     v.set_source(&SourcePatch {
         f0: Some(midi_to_hz(first[0])),
         voiced: Some(true),
-        pressure: Some(9.0),
-        tension: Some(0.55),
+        pressure: Some(src.and_then(|s| s["pressure"].as_f64()).unwrap_or(9.0)),
+        tension: Some(src.and_then(|s| s["tension"].as_f64()).unwrap_or(0.55)),
+        breathiness: src.and_then(|s| s["breathiness"].as_f64()),
+        brightness: src.and_then(|s| s["brightness"].as_f64()),
+        roughness: src.and_then(|s| s["roughness"].as_f64()),
+        glide: src.and_then(|s| s["glide"].as_f64()),
+        vibrato_rate: src.and_then(|s| s["vibratoRate"].as_f64()),
         ..Default::default()
     });
     let (mut t, mut k, mut end) = (t0, 0usize, 0.0f64);
     let mut phrase: Vec<SungNote> = Vec::new();
+    let mut dyn_gestures: Vec<Gesture> = Vec::new();
     let mut start = t;
+    let has_f0_track = f0_track.is_some();
     let flush = |phrase: &mut Vec<SungNote>, start: f64, v: &mut HumanVoice, end: &mut f64| {
         if phrase.is_empty() {
             return;
         }
-        let plan = plan_song(phrase, &SongOptions { body: body_name.into(), bpm, t0: start, vibrato, ..Default::default() });
+        let mut plan = plan_song(phrase, &SongOptions { body: mix, bpm, t0: start, vibrato: if has_f0_track { 0.0 } else { vibrato }, ..Default::default() });
+        if has_f0_track {
+            // Let the real continuous f0Track drive pitch (all slides, hançere, vibrato) instead of flat MIDI steps!
+            for g in &mut plan.gestures {
+                g.targets.remove(ControlKey::F0);
+                g.targets.remove(ControlKey::VIBRATO);
+            }
+        }
         v.schedule(&plan.gestures);
         *end = js_max(*end, plan.end);
         phrase.clear();
@@ -662,6 +726,14 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
                 start = t;
             }
             phrase.push(SungNote { midi: n[0], beats: n[1], syl: syl[k].clone() });
+            if (n[2] - 1.0).abs() > 0.02 {
+                let dur = n[1] * beat;
+                let ramp = js_min(0.05, dur * 0.35);
+                dyn_gestures.push(
+                    Gesture::new(t, t + dur, ramp, ramp, 2.2, Targets::default().with(ControlKey::BREATH, n[2]))
+                        .label("dyn"),
+                );
+            }
             k += 1;
         } else {
             flush(&mut phrase, start, &mut v, &mut end);
@@ -669,6 +741,38 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         t += n[1] * beat;
     }
     flush(&mut phrase, start, &mut v, &mut end);
+    if !dyn_gestures.is_empty() {
+        v.schedule(&dyn_gestures);
+    }
+    if let Some(pts) = &f0_track {
+        let mut f0_gs: Vec<Gesture> = Vec::with_capacity(pts.len());
+        for w in pts.windows(2) {
+            let (ta, hz) = (w[0][0], w[0][1]);
+            let tb = w[1][0];
+            if hz > 40.0 && tb > ta {
+                let dt = tb - ta;
+                let ramp = js_min(0.018, dt * 0.6);
+                f0_gs.push(Gesture::new(ta, tb + ramp * 0.5, ramp, ramp, 50.0, Targets::default().with(ControlKey::F0, hz)).label("f0track"));
+            }
+        }
+        v.schedule(&f0_gs);
+    }
+    if let Some(pts) = &breath_track {
+        let mut br_gs: Vec<Gesture> = Vec::with_capacity(pts.len());
+        for w in pts.windows(2) {
+            let (ta, mult) = (w[0][0], w[0][1]);
+            let tb = w[1][0];
+            if tb > ta {
+                let dt = tb - ta;
+                let ramp = js_min(0.025, dt * 0.6);
+                br_gs.push(Gesture::new(ta, tb + ramp * 0.5, ramp, ramp, 1.5, Targets::default().with(ControlKey::BREATH, mult)).label("brtrack"));
+            }
+        }
+        v.schedule(&br_gs);
+    }
+    if let Some(tb) = j["totalBeats"].as_f64() {
+        end = js_max(end, t0 + tb * beat);
+    }
     let n = js_round(FS * (end + 0.4)) as usize;
     let mut out = vec![0f32; n];
     let (frames, rec) = if artic_out.is_some() || tele_out.is_some() {
@@ -685,15 +789,35 @@ pub fn notes(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         println!("{path}: {} frames at {ARTIC_RATE} Hz", frames.len());
     }
     if let (Some(path), Some(r)) = (&tele_out, rec) {
-        std::fs::write(path, r.bytes(body_mix(body_name)?)).map_err(|e| format!("{path}: {e}"))?;
+        std::fs::write(path, r.bytes(mix)).map_err(|e| format!("{path}: {e}"))?;
         println!("{path}: {} telemetry frames every {TELE_HOP} samples", r.frames);
     }
     Ok(())
 }
 
 /// The beatbox kit, each sound alone, and a preset pattern through the sequencer.
-/// `render beatbox [outdir] [preset name | pattern] [body] [bpm] [bars]`
+/// `render beatbox [outdir] [preset name | pattern] [body] [bpm] [bars] [--t0 sec] [--out wav] [--tele file] [--total sec]`
 pub fn beatbox(ctx: &Ctx, a: &[String]) -> Result<(), String> {
+    let mut t0_opt: Option<f64> = None;
+    let mut out_opt: Option<String> = None;
+    let mut tele_opt: Option<String> = None;
+    let mut total_opt: Option<f64> = None;
+    let mut rest = Vec::new();
+    let mut it = a.iter();
+    while let Some(x) = it.next() {
+        if x == "--t0" {
+            t0_opt = Some(it.next().ok_or("--t0 needs sec")?.parse().map_err(|_| "bad --t0")?);
+        } else if x == "--out" {
+            out_opt = Some(it.next().ok_or("--out needs file")?.clone());
+        } else if x == "--tele" {
+            tele_opt = Some(it.next().ok_or("--tele needs file")?.clone());
+        } else if x == "--total" {
+            total_opt = Some(it.next().ok_or("--total needs sec")?.parse().map_err(|_| "bad --total")?);
+        } else {
+            rest.push(x.clone());
+        }
+    }
+    let a = &rest[..];
     let out_dir = arg(a, 0, "out/beatbox");
     let preset_name = arg(a, 1, "Boots and cats");
     let body_name = arg(a, 2, "male");
@@ -704,12 +828,58 @@ pub fn beatbox(ctx: &Ctx, a: &[String]) -> Result<(), String> {
         v.set_source(&SourcePatch {
             f0: Some(100.0),
             voiced: Some(true),
-            pressure: Some(8.0),
+            pressure: Some(8.5),
             ..Default::default()
         });
         v.set_gate(0.0);
         v
     };
+    // Exact-sync choir mode: schedule every step directly at t0 + step*step_dur and optionally record .tele
+    if let Some(out_wav) = out_opt {
+        let preset = BEAT_PRESETS.iter().find(|p| p.name.to_lowercase() == preset_name.to_lowercase());
+        let (text, mut bpm, swing) = match preset {
+            Some(p) => (p.text, p.bpm, p.swing),
+            None if parse_beat(preset_name).iter().any(Option::is_some) => (preset_name, 96.0, 0.0),
+            None => (BEAT_PRESETS[0].text, BEAT_PRESETS[0].bpm, BEAT_PRESETS[0].swing),
+        };
+        if let Some(bv) = a.get(3) {
+            bpm = bv.parse().map_err(|_| format!("bad bpm {bv:?}"))?;
+        }
+        let bars: f64 = match a.get(4) {
+            Some(n) => n.parse().map_err(|_| format!("bad bar count {n:?}"))?,
+            None => 4.0,
+        };
+        let t0 = t0_opt.unwrap_or(0.3);
+        let steps = parse_beat(text);
+        let step_dur = 60.0 / bpm / 4.0;
+        let total_steps = js_round(bars * steps.len() as f64) as usize;
+        let mut v = voice();
+        let mut player = BeatPlayer::new();
+        player.body = body_name.into();
+        let mut gs: Vec<Gesture> = Vec::new();
+        for s_idx in 0..total_steps {
+            if let Some(st) = &steps[s_idx % steps.len()] {
+                let mut hit = t0 + s_idx as f64 * step_dur;
+                if s_idx % 2 == 1 {
+                    hit += swing * 0.5 * step_dur;
+                }
+                gs.clear();
+                player.gestures(st, hit, step_dur, &mut gs);
+                v.schedule(&gs);
+            }
+        }
+        let dur_sec = total_opt.unwrap_or(t0 + total_steps as f64 * step_dur + 0.4);
+        let n = js_round(FS * dur_sec) as usize;
+        let mut out = vec![0f32; n];
+        let (_, rec) = render_tracked(&mut v, &mut out, false, tele_opt.is_some())?;
+        ctx.write_wav(&out_wav, &out)?;
+        println!("{out_wav}: {} s, peak {}", fixed(n as f64 / FS, 2), fixed(peak(&out), 3));
+        if let (Some(path), Some(r)) = (&tele_opt, rec) {
+            std::fs::write(path, r.bytes(body_mix(body_name)?)).map_err(|e| format!("{path}: {e}"))?;
+            println!("{path}: {} telemetry frames every {TELE_HOP} samples", r.frames);
+        }
+        return Ok(());
+    }
     let at = |t: f64| js_round(t * FS) as usize;
 
     // ---- each sound alone
